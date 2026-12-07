@@ -42,8 +42,8 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     Genera 3,000 simulaciones de un filtro activo analógico con 51 puntos de frecuencia
     en DuckDB (semilla 0.42), con tres estados:
       0 -> Sano
-      1 -> Fallo de R1 (resistencia degradada)
-      2 -> Fallo de C1 (condensador degradado)
+      1 -> Fallo resistencia (resistencia degradada)
+      2 -> Fallo condensador (condensador degradado)
     Calcula métricas descriptivas (Tukey), limpieza (5% nulos + mediana + capping +
     StandardScaler en 51 frecuencias), pruebas inferenciales (T-test y regresión)
     y agrupamiento K-Means en 3 niveles de degradación/riesgo.
@@ -104,11 +104,11 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         magnitud = g_pass / np.sqrt(1.0 + (freqs_hz / fc) ** 4)
 
         if f_code == 1:
-            pico_r1 = 2.8 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc * 1.15)) / 0.22) ** 2)
-            magnitud = magnitud + pico_r1 * (0.6 + 0.8 * r1) - 1.2 * r2
+            pico_resistencia = 2.8 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc * 1.15)) / 0.22) ** 2)
+            magnitud = magnitud + pico_resistencia * (0.6 + 0.8 * r1) - 1.2 * r2
         elif f_code == 2:
-            pico_c1 = 4.6 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc * 0.85)) / 0.18) ** 2)
-            magnitud = magnitud + pico_c1 * (0.7 + 0.7 * r2) - 0.8 * r3
+            pico_condensador = 4.6 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc * 0.85)) / 0.18) ** 2)
+            magnitud = magnitud + pico_condensador * (0.7 + 0.7 * r2) - 0.8 * r3
         else:
             pico_sano = 0.4 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc)) / 0.25) ** 2)
             magnitud = magnitud + pico_sano * r1
@@ -144,8 +144,8 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
 
     etiqueta_fallo = {
         0: "Sano",
-        1: "Fallo de R1",
-        2: "Fallo de C1",
+        1: "Fallo resistencia",
+        2: "Fallo condensador",
     }
     df_raw["tipo_fallo"] = df_raw["fault_code"].map(etiqueta_fallo)
     df_raw["max_gain_db"] = df_raw[gain_cols].max(axis=1)
@@ -208,11 +208,12 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
             "Operación dentro de especificación: mantener diseño nominal y registro de control de calidad."
         ),
         "Degradación temprana": (
-            "Monitoreo preventivo: programar inspección de tolerancias en R1 y C1 y verificar deriva térmica."
+            "Monitoreo preventivo: programar inspección de tolerancias en Fallo resistencia y Fallo condensador "
+            "y verificar deriva térmica."
         ),
         "Degradación crítica": (
-            "Priorizar sustitución del componente degradado (R1 o C1) y ajustar parámetros del filtro "
-            "antes de que el circuito falle por completo."
+            "Priorizar sustitución del componente degradado (Fallo resistencia o Fallo condensador) y ajustar "
+            "parámetros del filtro antes de que el circuito falle por completo."
         ),
     }
 
@@ -220,8 +221,8 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     df_clean["accion_circuito"] = df_clean["estado_cluster"].map(acciones_r5)
 
     gmax_sano = df_clean.loc[df_clean["fault_code"] == 0, "max_gain_db"]
-    gmax_r1 = df_clean.loc[df_clean["fault_code"] == 1, "max_gain_db"]
-    t_stat, p_val_ttest = stats.ttest_ind(gmax_r1, gmax_sano, equal_var=False)
+    gmax_resistencia = df_clean.loc[df_clean["fault_code"] == 1, "max_gain_db"]
+    t_stat, p_val_ttest = stats.ttest_ind(gmax_resistencia, gmax_sano, equal_var=False)
 
     slope, intercept, r_val, p_val_reg, std_err = stats.linregress(
         df_clean["cutoff_freq_hz"], df_clean["passband_gain_db"]
@@ -249,7 +250,7 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         "X_51_std": X_51_scaled.std(axis=0),
         "siluetas": siluetas,
         "media_gmax_sano": float(gmax_sano.mean()),
-        "media_gmax_r1": float(gmax_r1.mean()),
+        "media_gmax_resistencia": float(gmax_resistencia.mean()),
         "t_stat": float(t_stat),
         "p_val_ttest": float(p_val_ttest),
         "slope": float(slope),
@@ -303,7 +304,7 @@ with col_main:
         "**Situación del problema:** En el diseño de circuitos integrados, un componente de un filtro activo "
         "puede degradarse progresivamente antes de fallar por completo. A partir de **3,000 simulaciones** con "
         "**51 puntos de frecuencia** cada una, se busca identificar si el circuito está **Sano (0)**, presenta "
-        "**Fallo de R1 (1)** o **Fallo de C1 (2)**, anticipar fallos antes de la pérdida total de función y "
+        "**Fallo resistencia (1)** o **Fallo condensador (2)**, anticipar fallos antes de la pérdida total de función y "
         "agrupar los circuitos según su nivel de degradación."
     )
 
@@ -324,14 +325,14 @@ with col_main:
         st.subheader("1.2. Tipos de datos y fuentes de datos")
         st.write(
             "El conjunto corresponde a simulaciones eléctricas de un filtro activo (datos numéricos continuos en "
-            "frecuencia y ganancia en dB, junto con etiquetas de estado: Sano, Fallo de R1 y Fallo de C1)."
+            "frecuencia y ganancia en dB, junto con etiquetas de estado: Sano, Fallo resistencia y Fallo condensador)."
         )
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Simulaciones ACFD", f"{len(df):,}")
         m2.metric("Puntos de Frecuencia", len(res["freqs_hz"]))
         m3.metric("Rango de Frecuencia", "100 Hz – 100 kHz")
-        m4.metric("Estados de Circuito", "3 (Sano, R1, C1)")
+        m4.metric("Estados de Circuito", "3 (Sano, Fallo resistencia, Fallo condensador)")
 
         st.subheader("1.3. Ética y privacidad en el manejo de datos")
         st.write(
@@ -382,7 +383,7 @@ with col_main:
             st.pyplot(fig)
             st.caption(
                 "Explicación de la gráfica: compara cómo se distribuye la ganancia cerca de 1 kHz entre circuitos "
-                "sanos, con fallo de R1 y con fallo de C1."
+                "sanos, con Fallo resistencia y con Fallo condensador."
             )
 
         with col_v2:
@@ -461,11 +462,11 @@ with col_main:
 
         st.subheader("4.1. Pruebas de hipótesis e intervalos de confianza")
         st.write(
-            "Prueba t entre circuitos sanos y circuitos con fallo de R1 sobre la ganancia máxima (dB):"
+            "Prueba t entre circuitos sanos y circuitos con Fallo resistencia sobre la ganancia máxima (dB):"
         )
         t1, t2, t3, t4 = st.columns(4)
         t1.metric("Ganancia máx. Sano", f"{res['media_gmax_sano']:.2f} dB")
-        t2.metric("Ganancia máx. Fallo R1", f"{res['media_gmax_r1']:.2f} dB")
+        t2.metric("Ganancia máx. Fallo resistencia", f"{res['media_gmax_resistencia']:.2f} dB")
         t3.metric("Estadístico t", f"{res['t_stat']:.4f}")
         t4.metric("Valor p", f"{res['p_val_ttest']:.4e}")
 
@@ -545,7 +546,7 @@ with col_main:
         with col_f1:
             fallo_elegido = st.selectbox(
                 "Tipo de fallo del circuito:",
-                ["Sano", "Fallo de R1", "Fallo de C1"],
+                ["Sano", "Fallo resistencia", "Fallo condensador"],
             )
         with col_f2:
             fc_min_sel = st.slider(
