@@ -10,7 +10,7 @@ from sklearn.preprocessing import StandardScaler
 import streamlit as st
 
 # ==============================================================================
-# CONFIGURACIÓN GENERAL DE LA APLICACIÓN
+# CONFIGURACIÓN GENERAL DE LA APLICACIÓN STREAMLIT
 # ==============================================================================
 st.set_page_config(
     page_title="🔌 Diagnóstico de Fallos en Circuitos Analógicos (ACFD)",
@@ -21,7 +21,7 @@ sns.set_theme(style="whitegrid")
 
 
 def enmascarar_sensible(valor: str, modo: str = "general") -> str:
-    """Oculta datos sensibles con asteriscos (***) para proteger la privacidad."""
+    """Enmascara metadatos sensibles con asteriscos (***) como protocolo de privacidad."""
     if valor is None or pd.isna(valor):
         return "***"
     texto = str(valor).strip()
@@ -39,14 +39,14 @@ def enmascarar_sensible(valor: str, modo: str = "general") -> str:
 @st.cache_data
 def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     """
-    Genera 3,000 simulaciones de un filtro activo analógico con 51 puntos de frecuencia
-    en DuckDB (semilla 0.42), con tres estados:
+    Genera 3,000 simulaciones reproducibles en DuckDB (semilla 0.42) de un filtro activo
+    con 51 frecuencias entre 100 Hz y 100 kHz:
       0 -> Sano
-      1 -> Fallo resistencia (resistencia degradada)
-      2 -> Fallo condensador (condensador degradado)
-    Calcula métricas descriptivas (Tukey), limpieza (5% nulos + mediana + capping +
-    StandardScaler en 51 frecuencias), pruebas inferenciales (T-test y regresión)
-    y agrupamiento K-Means en 3 niveles de degradación/riesgo.
+      1 -> Fallo resistencia
+      2 -> Fallo condensador
+    Ejecuta estadística descriptiva (Tukey), limpieza (5% nulos -> mediana, capping IQR,
+    estandarización Z-score), inferencia (t de Student con IC 95% y regresión/Pearson)
+    y agrupamiento K-Means evaluado con coeficiente de silueta.
     """
     con = duckdb.connect(database=":memory:")
     con.execute("SELECT setseed(0.42);")
@@ -113,7 +113,7 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
             pico_sano = 0.4 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc)) / 0.25) ** 2)
             magnitud = magnitud + pico_sano * r1
 
-        # Picos de resonancia anómalos en frecuencias fuera de la referencia de corte (índice 25)
+        # Picos de resonancia anómalos en frecuencias adyacentes para detección con regla de Tukey
         if i % 83 == 0:
             magnitud[21] += 12.5
         if i % 137 == 0:
@@ -151,6 +151,7 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     df_raw["max_gain_db"] = df_raw[gain_cols].max(axis=1)
     df_raw["peak_resonance_db"] = df_raw[gain_cols].max(axis=1) - df_raw[col_corte_sim]
 
+    # Estadística descriptiva y Regla de Tukey (IQR)
     q1_res = float(df_raw["peak_resonance_db"].quantile(0.25))
     q3_res = float(df_raw["peak_resonance_db"].quantile(0.75))
     iqr_res = q3_res - q1_res
@@ -160,11 +161,21 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         (df_raw["peak_resonance_db"] < tukey_inf) | (df_raw["peak_resonance_db"] > tukey_sup)
     )
 
+    # Preparación y limpieza: 5% nulos -> mediana, capping IQR y estandarización Z-score
     rng = np.random.default_rng(42)
     df_clean = df_raw.copy()
     n_nulos = int(round(len(df_clean) * 0.05))
     idx_nulos = rng.choice(df_clean.index, size=n_nulos, replace=False)
     df_clean.loc[idx_nulos, col_corte_sim] = np.nan
+
+    # Estadísticos antes de limpieza (con nulos y extremos)
+    stats_antes = {
+        "nulos_corte": int(df_clean[col_corte_sim].isna().sum()),
+        "media_corte": float(df_clean[col_corte_sim].mean()),
+        "std_corte": float(df_clean[col_corte_sim].std()),
+        "max_global_db": float(df_clean[gain_cols].max().max()),
+        "min_global_db": float(df_clean[gain_cols].min().min()),
+    }
 
     mediana_corte = float(df_clean[col_corte_sim].median())
     df_clean[col_corte_sim] = df_clean[col_corte_sim].fillna(mediana_corte)
@@ -180,9 +191,18 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     df_clean["max_gain_db"] = df_clean[gain_cols].max(axis=1)
     df_clean["peak_resonance_db"] = df_clean[gain_cols].max(axis=1) - df_clean[col_corte_sim]
 
+    stats_despues = {
+        "nulos_corte": int(df_clean[col_corte_sim].isna().sum()),
+        "media_corte": float(df_clean[col_corte_sim].mean()),
+        "std_corte": float(df_clean[col_corte_sim].std()),
+        "max_global_db": float(df_clean[gain_cols].max().max()),
+        "min_global_db": float(df_clean[gain_cols].min().min()),
+    }
+
     scaler = StandardScaler()
     X_51_scaled = scaler.fit_transform(df_clean[gain_cols])
 
+    # Selección de k con Coeficiente de Silueta (k = 2..6)
     siluetas = {}
     for k in range(2, 7):
         km_tmp = KMeans(n_clusters=k, random_state=42, n_init=10)
@@ -198,35 +218,38 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         .sort_values()
         .index.tolist()
     )
-    nombres_r5 = {
+    nombres_segmentos = {
         orden_clusters[0]: "Circuito sano",
         orden_clusters[1]: "Degradación temprana",
         orden_clusters[2]: "Degradación crítica",
     }
-    acciones_r5 = {
+    acciones_segmentos = {
         "Circuito sano": (
-            "Operación dentro de especificación: mantener diseño nominal y registro de control de calidad."
+            "Mantener operación nominal: el filtro conserva su respuesta en frecuencia esperada sin "
+            "deriva relevante en resistencia o condensador; continuar monitoreo rutinario."
         ),
         "Degradación temprana": (
-            "Monitoreo preventivo: programar inspección de tolerancias en Fallo resistencia y Fallo condensador "
-            "y verificar deriva térmica."
+            "Inspección preventiva y recalibración: verificar tolerancias de Fallo resistencia y "
+            "Fallo condensador ante deriva térmica o envejecimiento moderado antes de que aparezca resonancia severa."
         ),
         "Degradación crítica": (
-            "Priorizar sustitución del componente degradado (Fallo resistencia o Fallo condensador) y ajustar "
-            "parámetros del filtro antes de que el circuito falle por completo."
+            "Acción prioritaria — sustitución inmediata del componente degradado: reemplazar la resistencia o el "
+            "condensador afectado y revalidar la curva de Bode antes de liberar el circuito integrado."
         ),
     }
 
-    df_clean["estado_cluster"] = df_clean["cluster_raw"].map(nombres_r5)
-    df_clean["accion_circuito"] = df_clean["estado_cluster"].map(acciones_r5)
+    df_clean["estado_cluster"] = df_clean["cluster_raw"].map(nombres_segmentos)
+    df_clean["accion_circuito"] = df_clean["estado_cluster"].map(acciones_segmentos)
 
+    # Inferencia: Prueba t de Student con Intervalo de Confianza al 95%
     gmax_sano = df_clean.loc[df_clean["fault_code"] == 0, "max_gain_db"]
     gmax_resistencia = df_clean.loc[df_clean["fault_code"] == 1, "max_gain_db"]
-    t_stat, p_val_ttest = stats.ttest_ind(gmax_resistencia, gmax_sano, equal_var=False)
+    t_res = stats.ttest_ind(gmax_resistencia, gmax_sano, equal_var=False)
+    ci_95 = t_res.confidence_interval(confidence_level=0.95)
+    diff_medias = float(gmax_resistencia.mean() - gmax_sano.mean())
 
-    slope, intercept, r_val, p_val_reg, std_err = stats.linregress(
-        df_clean["cutoff_freq_hz"], df_clean["passband_gain_db"]
-    )
+    # Regresión lineal simple y correlación de Pearson
+    reg_res = stats.linregress(df_clean["cutoff_freq_hz"], df_clean["passband_gain_db"])
 
     return {
         "df_raw": df_raw,
@@ -236,7 +259,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         "gain_cols": gain_cols,
         "col_1khz": col_1khz,
         "col_corte_sim": col_corte_sim,
-        "media_ganancia_corte": float(df_raw[col_corte_sim].mean()),
         "q1_res": q1_res,
         "q3_res": q3_res,
         "iqr_res": iqr_res,
@@ -246,19 +268,24 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         "mediana_corte": mediana_corte,
         "cap_g_inf": cap_g_inf,
         "cap_g_sup": cap_g_sup,
+        "stats_antes": stats_antes,
+        "stats_despues": stats_despues,
         "X_51_mean": X_51_scaled.mean(axis=0),
         "X_51_std": X_51_scaled.std(axis=0),
         "siluetas": siluetas,
         "media_gmax_sano": float(gmax_sano.mean()),
         "media_gmax_resistencia": float(gmax_resistencia.mean()),
-        "t_stat": float(t_stat),
-        "p_val_ttest": float(p_val_ttest),
-        "slope": float(slope),
-        "intercept": float(intercept),
-        "r_val": float(r_val),
-        "r2_val": float(r_val**2),
-        "p_val_reg": float(p_val_reg),
-        "acciones_r5": acciones_r5,
+        "diff_medias": diff_medias,
+        "t_stat": float(t_res.statistic),
+        "p_val_ttest": float(t_res.pvalue),
+        "ci_low": float(ci_95.low),
+        "ci_high": float(ci_95.high),
+        "slope": float(reg_res.slope),
+        "intercept": float(reg_res.intercept),
+        "r_val": float(reg_res.rvalue),
+        "r2_val": float(reg_res.rvalue**2),
+        "p_val_reg": float(reg_res.pvalue),
+        "acciones_segmentos": acciones_segmentos,
     }
 
 
@@ -268,7 +295,7 @@ df = res["df_clean"]
 
 
 # ==============================================================================
-# NAVEGACIÓN LATERAL DERECHA (SOLO U1..U6 CON EMOJI ALUSIVO AL TEMA)
+# NAVEGACIÓN LATERAL DERECHA POR UNIDAD (U1 A U6 CON EMOJIS)
 # ==============================================================================
 col_main, col_nav = st.columns([4.7, 1.0], gap="large")
 
@@ -301,44 +328,50 @@ with col_nav:
 with col_main:
     st.title("🔌 Diagnóstico de Fallos en Circuitos Analógicos (ACFD)")
     st.markdown(
-        "**Situación del problema:** En el diseño de circuitos integrados, un componente de un filtro activo "
-        "puede degradarse progresivamente antes de fallar por completo. A partir de **3,000 simulaciones** con "
-        "**51 puntos de frecuencia** cada una, se busca identificar si el circuito está **Sano (0)**, presenta "
-        "**Fallo resistencia (1)** o **Fallo condensador (2)**, anticipar fallos antes de la pérdida total de función y "
-        "agrupar los circuitos según su nivel de degradación."
+        "**Situación y pregunta de decisión:** En el diseño y verificación de circuitos integrados analógicos, "
+        "un componente pasivo dentro de un filtro activo puede degradarse gradualmente antes de causar una falla total. "
+        "**¿Cómo podemos identificar si un circuito está Sano o si presenta Fallo resistencia o Fallo condensador "
+        "a partir de su respuesta en frecuencia (curvas de Bode), y cómo segmentar los circuitos para priorizar su "
+        "reemplazo antes de que dejen de funcionar?**"
     )
 
     unidad = st.session_state.unidad_sel
 
-    # --------------------------------------------------------------------------
-    # UNIDAD 1: FUNDAMENTOS DE ANÁLISIS DE DATOS (1.1, 1.2, 1.3)
-    # --------------------------------------------------------------------------
+    # ==========================================================================
+    # UNIDAD 1: SITUACIÓN, DATOS Y PROTOCOLO ÉTICO
+    # ==========================================================================
     if unidad == "U1":
-        st.header("🔌 Unidad 1: Fundamentos de Análisis de Datos")
-
-        st.subheader("1.1. Introducción al análisis de datos y su importancia en la toma de decisiones")
+        st.header("🔌 Unidad 1: Situación, Descripción de Datos y Protocolo Ético")
         st.write(
-            "Transformar las curvas de respuesta en frecuencia en indicadores claros permite decidir a tiempo "
-            "qué filtros requieren revisión o sustitución de componentes antes de que fallen en operación."
-        )
-
-        st.subheader("1.2. Tipos de datos y fuentes de datos")
-        st.write(
-            "El conjunto corresponde a simulaciones eléctricas de un filtro activo (datos numéricos continuos en "
-            "frecuencia y ganancia en dB, junto con etiquetas de estado: Sano, Fallo resistencia y Fallo condensador)."
+            "El estudio analiza **3,000 simulaciones** de un filtro activo analógico (inspirado en el conjunto "
+            "*Analog Circuit Fault Diagnosis — ACFD*), donde cada simulación registra **51 puntos de frecuencia** "
+            "espaciados logarítmicamente entre **100 Hz y 100 kHz**."
         )
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Simulaciones ACFD", f"{len(df):,}")
+        m1.metric("Simulaciones Totales", f"{len(df):,}")
         m2.metric("Puntos de Frecuencia", len(res["freqs_hz"]))
-        m3.metric("Rango de Frecuencia", "100 Hz – 100 kHz")
-        m4.metric("Estados de Circuito", "3 (Sano, Fallo resistencia, Fallo condensador)")
+        m3.metric("Banda Analizada", "100 Hz – 100 kHz")
+        m4.metric("Estados Evaluados", "Sano · Fallo resistencia · Fallo condensador")
 
-        st.subheader("1.3. Ética y privacidad en el manejo de datos")
+        st.markdown("### Tipos de datos y justificación frente a la pregunta de decisión")
         st.write(
-            "Aunque las curvas de Bode provienen de simulaciones de circuitos y no contienen datos personales "
-            "de usuarios finales, cualquier metadato de laboratorio o acceso asociado a las corridas debe "
-            "protegerse mediante enmascaramiento con asteriscos (***) para evitar exposiciones indebidas."
+            "- **Variables numéricas continuas:** Ganancia en decibelios (`gain_db_f01` a `gain_db_f51`), frecuencia "
+            "de corte (`cutoff_freq_hz`), ganancia en banda de paso (`passband_gain_db`), ganancia máxima (`max_gain_db`) "
+            "y pico de resonancia (`peak_resonance_db`).\n"
+            "- **Variables categóricas:** Estado físico del circuito (`Sano`, `Fallo resistencia`, `Fallo condensador`) "
+            "y clúster operativo asignado.\n"
+            "- **Por qué sirve este dataset:** La degradación de una resistencia altera la ganancia y el amortiguamiento, "
+            "mientras que la degradación de un condensador desplaza la frecuencia de corte y provoca resonancias; por eso "
+            "las 51 frecuencias de la curva de Bode permiten detectar fallos incipientes antes de la pérdida total de señal."
+        )
+
+        st.markdown("### Protocolo de manejo ético y privacidad de los datos")
+        st.write(
+            "Las curvas eléctricas provienen de simulaciones de laboratorio y no contienen datos personales de usuarios "
+            "finales. Sin embargo, para cumplir el principio de minimización y evitar la exposición de identificadores "
+            "internos de ingenieros, correos de laboratorio o tokens de calibración, se aplica un **protocolo de "
+            "enmascaramiento con asteriscos (`***`)** antes de visualizar o compartir los registros."
         )
         df_etica = pd.DataFrame({
             "sim_id": df_raw["sim_id"].head(8),
@@ -346,63 +379,87 @@ with col_main:
             "responsable_protegido": df_raw["responsable_id"].head(8).apply(lambda v: enmascarar_sensible(v, "general")),
             "correo_protegido": df_raw["correo_contacto"].head(8).apply(lambda v: enmascarar_sensible(v, "correo")),
             "token_protegido": df_raw["token_acceso"].head(8).apply(lambda v: enmascarar_sensible(v, "clave")),
+            "cutoff_freq_hz": df_raw["cutoff_freq_hz"].head(8),
             "passband_gain_db": df_raw["passband_gain_db"].head(8),
         })
         st.dataframe(df_etica, use_container_width=True)
         st.caption(
-            "Explicación de la tabla: los campos de identificación, correo y token aparecen ocultos con asteriscos (***) "
-            "mientras se conservan las variables técnicas de la simulación."
+            "Explicación de la tabla: se conserva la trazabilidad técnica (`sim_id`, `tipo_fallo`, frecuencia y ganancia) "
+            "mientras los identificadores sensibles aparecen ocultos con asteriscos (`***`)."
         )
 
-    # --------------------------------------------------------------------------
-    # UNIDAD 2: ESTADÍSTICA DESCRIPTIVA Y EXPLORATORIA (2.1, 2.2, 2.3)
-    # --------------------------------------------------------------------------
+    # ==========================================================================
+    # UNIDAD 2: ESTADÍSTICA DESCRIPTIVA Y EXPLORATORIA
+    # ==========================================================================
     elif unidad == "U2":
         st.header("📉 Unidad 2: Estadística Descriptiva y Exploratoria")
-
-        st.subheader("2.1. Medidas de tendencia central y dispersión")
         st.write(
-            "Se calcula la ganancia promedio en la frecuencia clave de corte de referencia y se resumen "
-            "las métricas de dispersión y resonancia."
+            "Se calculan las medidas de tendencia central y dispersión (media, mediana, desviación estándar y rango) "
+            "sobre la ganancia en la frecuencia de corte de referencia y cerca de 1 kHz, se visualizan las distribuciones "
+            "y se detectan picos de resonancia anómalos mediante la regla de Tukey (IQR)."
         )
+
+        s_corte = df_raw[res["col_corte_sim"]]
+        s_1khz = df_raw[res["col_1khz"]]
+
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Media ganancia en corte", f"{res['media_ganancia_corte']:.2f} dB")
-        c2.metric("Ganancia media a ~1 kHz", f"{df_raw[res['col_1khz']].mean():.2f} dB")
-        c3.metric("Mediana ganancia a ~1 kHz", f"{df_raw[res['col_1khz']].median():.2f} dB")
-        c4.metric("Picos anómalos (Tukey)", f"{int(df_raw['resonancia_anomala_tukey'].sum())}")
+        c1.metric("Media ganancia en corte", f"{s_corte.mean():.2f} dB")
+        c2.metric("Mediana ganancia en corte", f"{s_corte.median():.2f} dB")
+        c3.metric("Desv. estándar en corte", f"{s_corte.std():.2f} dB")
+        c4.metric("Rango en corte (Max - Min)", f"{(s_corte.max() - s_corte.min()):.2f} dB")
 
-        st.subheader("2.2. Visualización de datos para análisis exploratorio")
+        st.markdown("### Comparación entre subgrupos (`Sano`, `Fallo resistencia`, `Fallo condensador`)")
+        resumen_subgrupos = (
+            df_raw.groupby("tipo_fallo", as_index=False)
+            .agg(
+                simulaciones=("sim_id", "count"),
+                media_1khz_db=(res["col_1khz"], "mean"),
+                mediana_1khz_db=(res["col_1khz"], "median"),
+                std_1khz_db=(res["col_1khz"], "std"),
+                rango_1khz_db=(res["col_1khz"], lambda s: s.max() - s.min()),
+                resonancia_media_db=("peak_resonance_db", "mean"),
+            )
+            .round(3)
+        )
+        st.dataframe(resumen_subgrupos, use_container_width=True)
+        st.caption(
+            "Interpretación: mientras los circuitos Sano mantienen una ganancia estable alrededor de 1 kHz, "
+            "Fallo resistencia reduce el nivel promedio de ganancia y Fallo condensador incrementa la variabilidad "
+            "y el pico de resonancia."
+        )
+
         col_v1, col_v2 = st.columns(2)
-
         with col_v1:
             fig, ax = plt.subplots(figsize=(6.5, 4.2))
             sns.histplot(data=df_raw, x=res["col_1khz"], hue="tipo_fallo", kde=True, palette="Set2", ax=ax)
-            ax.set_title("Distribución de ganancia a ~1 kHz por estado")
+            ax.set_title("Histograma de ganancia a ~1 kHz por estado")
             ax.set_xlabel("Ganancia a ~1 kHz (dB)")
-            ax.set_ylabel("Cantidad de simulaciones")
+            ax.set_ylabel("Frecuencia de simulaciones")
             st.pyplot(fig)
             st.caption(
-                "Explicación de la gráfica: compara cómo se distribuye la ganancia cerca de 1 kHz entre circuitos "
-                "sanos, con Fallo resistencia y con Fallo condensador."
+                "Explicación de la gráfica: muestra cómo se desplaza y ensancha la distribución de ganancia "
+                "a 1 kHz cuando existe Fallo resistencia o Fallo condensador frente al circuito Sano."
             )
 
         with col_v2:
             fig, ax = plt.subplots(figsize=(6.5, 4.2))
             sns.boxplot(data=df_raw, x="tipo_fallo", y="peak_resonance_db", palette="Set2", ax=ax)
-            ax.set_title("Pico de resonancia respecto a frecuencia de corte")
+            ax.set_title("Diagrama de caja de picos de resonancia por estado")
             ax.set_xlabel("Estado del circuito")
-            ax.set_ylabel("Diferencia de ganancia (dB)")
+            ax.set_ylabel("Pico de resonancia (dB)")
             st.pyplot(fig)
             st.caption(
-                "Explicación de la gráfica: muestra la mediana y dispersión del pico de resonancia en cada tipo "
-                "de circuito, destacando los picos elevados asociados a degradación."
+                "Explicación de la gráfica: exhibe la mediana, los cuartiles y los puntos atípicos superiores "
+                "que evidencian resonancias anómalas por degradación."
             )
 
-        st.subheader("2.3. Identificación de patrones y anomalías en los datos")
+        st.markdown("### Detección de anomalías con la Regla de Tukey (IQR)")
+        n_anom = int(df_raw["resonancia_anomala_tukey"].sum())
         st.write(
-            f"Con la regla de Tukey (Q1 = {res['q1_res']:.2f} dB, Q3 = {res['q3_res']:.2f} dB, "
-            f"IQR = {res['iqr_res']:.2f} dB), el límite superior es {res['tukey_sup']:.2f} dB. "
-            "Los valores por encima de ese umbral señalan picos de resonancia anómalos."
+            f"Con **Q1 = {res['q1_res']:.2f} dB**, **Q3 = {res['q3_res']:.2f} dB** e **IQR = {res['iqr_res']:.2f} dB**, "
+            f"los límites de Tukey son **[{res['tukey_inf']:.2f} dB, {res['tukey_sup']:.2f} dB]**. Se detectaron "
+            f"**{n_anom} simulaciones con picos de resonancia anómalos**, lo que permite aislar unidades con "
+            "inestabilidad en su respuesta en frecuencia."
         )
         st.dataframe(
             df_raw[df_raw["resonancia_anomala_tukey"]][
@@ -411,76 +468,103 @@ with col_main:
             use_container_width=True,
         )
 
-    # --------------------------------------------------------------------------
-    # UNIDAD 3: PREPARACIÓN Y LIMPIEZA DE DATOS (3.1, 3.2, 3.3)
-    # --------------------------------------------------------------------------
+    # ==========================================================================
+    # UNIDAD 3: PREPARACIÓN Y LIMPIEZA DE DATOS
+    # ==========================================================================
     elif unidad == "U3":
         st.header("🧼 Unidad 3: Preparación y Limpieza de Datos")
-
-        st.subheader("3.1. Técnicas de limpieza y preprocesamiento de datos")
         st.write(
-            "Se organiza el flujo de preparación sobre las 3,000 simulaciones y sus 51 puntos de frecuencia "
-            "para dejar el conjunto listo para inferencia y segmentación."
+            "Para asegurar que los modelos estadísticos y de agrupamiento no se vean distorsionados por datos "
+            "faltantes, picos extremos o diferencias de escala entre frecuencias, se aplican tres técnicas:"
+        )
+        st.write(
+            f"1. **Imputación por mediana (5% de nulos simulados = {res['n_nulos']} registros en `{res['col_corte_sim']}`):** "
+            f"Se eligió la **mediana ({res['mediana_corte']:.2f} dB)** en lugar de la media porque la mediana es robusta "
+            "ante los picos de resonancia asimétricos presentes en circuitos degradados.\n"
+            f"2. **Capping (winsorización por límites IQR en `[{res['cap_g_inf']:.2f}, {res['cap_g_sup']:.2f}] dB`):** "
+            "Se acotan los valores extremos en lugar de eliminar filas para conservar las 3,000 simulaciones y evitar "
+            "que picos aislados arrastren los centroides.\n"
+            "3. **Estandarización Z-score (`StandardScaler` en las 51 frecuencias):** Se eligió Z-score sobre Min-Max "
+            "para centrar cada frecuencia en media 0 y desviación estándar 1, evitando que un valor extremo comprima "
+            "el rango de las demás simulaciones."
         )
 
-        st.subheader("3.2. Manejo de datos faltantes y outliers")
-        st.write(
-            f"Se simuló un 5% de valores faltantes ({res['n_nulos']} registros) en la ganancia de frecuencia "
-            f"de corte y se imputaron con la mediana ({res['mediana_corte']:.2f} dB). Además, se aplicó capping "
-            f"a las ganancias extremas en el rango [{res['cap_g_inf']:.2f}, {res['cap_g_sup']:.2f}] dB."
+        st.markdown("### Comparativa Antes y Después de la Limpieza")
+        df_comparativa = pd.DataFrame({
+            "Indicador": [
+                "Valores nulos en frecuencia de corte",
+                "Media en frecuencia de corte (dB)",
+                "Desviación estándar en corte (dB)",
+                "Ganancia máxima global (dB)",
+                "Ganancia mínima global (dB)",
+            ],
+            "Antes de limpieza": [
+                res["stats_antes"]["nulos_corte"],
+                round(res["stats_antes"]["media_corte"], 3),
+                round(res["stats_antes"]["std_corte"], 3),
+                round(res["stats_antes"]["max_global_db"], 3),
+                round(res["stats_antes"]["min_global_db"], 3),
+            ],
+            "Después de limpieza": [
+                res["stats_despues"]["nulos_corte"],
+                round(res["stats_despues"]["media_corte"], 3),
+                round(res["stats_despues"]["std_corte"], 3),
+                round(res["stats_despues"]["max_global_db"], 3),
+                round(res["stats_despues"]["min_global_db"], 3),
+            ],
+        })
+        st.dataframe(df_comparativa, use_container_width=True)
+        st.caption(
+            "Explicación de la tabla: se eliminan los 150 valores nulos mediante imputación por mediana y se estabilizan "
+            "los extremos de ganancia tras el capping."
         )
-        p1, p2, p3 = st.columns(3)
-        p1.metric("Nulos simulados (5%)", f"{res['n_nulos']}")
-        p2.metric("Mediana imputada", f"{res['mediana_corte']:.2f} dB")
-        p3.metric("Límite superior capping", f"{res['cap_g_sup']:.2f} dB")
 
-        st.subheader("3.3. Transformación y normalización de datos")
-        st.write(
-            "Se estandarizaron los 51 puntos de frecuencia mediante Z-score (StandardScaler) para que todas "
-            "las frecuencias aporten de manera equilibrada al cálculo de distancias en K-Means."
-        )
-        df_norm_resumen = pd.DataFrame({
-            "punto_frecuencia": [res["freq_cols"][0], res["freq_cols"][25], res["freq_cols"][-1]],
+        st.markdown("### Verificación de Estandarización Z-score en los 51 Puntos de Frecuencia")
+        df_norm = pd.DataFrame({
+            "frecuencia_muestra": [res["freq_cols"][0], res["freq_cols"][25], res["freq_cols"][-1]],
             "media_estandarizada": [
                 round(float(res["X_51_mean"][0]), 4),
                 round(float(res["X_51_mean"][25]), 4),
                 round(float(res["X_51_mean"][-1]), 4),
             ],
-            "desv_estandarizada": [
+            "desviacion_estandarizada": [
                 round(float(res["X_51_std"][0]), 4),
                 round(float(res["X_51_std"][25]), 4),
                 round(float(res["X_51_std"][-1]), 4),
             ],
         })
-        st.dataframe(df_norm_resumen, use_container_width=True)
+        st.dataframe(df_norm, use_container_width=True)
 
-    # --------------------------------------------------------------------------
-    # UNIDAD 4: ANÁLISIS ESTADÍSTICO INFERENCIAL (4.1, 4.2, 4.3)
-    # --------------------------------------------------------------------------
+    # ==========================================================================
+    # UNIDAD 4: ANÁLISIS ESTADÍSTICO INFERENCIAL
+    # ==========================================================================
     elif unidad == "U4":
         st.header("📐 Unidad 4: Análisis Estadístico Inferencial")
 
-        st.subheader("4.1. Pruebas de hipótesis e intervalos de confianza")
+        st.markdown("### Prueba t de Student (IC 95%): Ganancia máxima en `Sano` vs. `Fallo resistencia`")
         st.write(
-            "Prueba t entre circuitos sanos y circuitos con Fallo resistencia sobre la ganancia máxima (dB):"
+            "- **Hipótesis nula ($H_0$):** La ganancia máxima media es igual en circuitos Sano y con Fallo resistencia ($\\mu_{\\text{R}} = \\mu_{\\text{Sano}}$).\n"
+            "- **Hipótesis alternativa ($H_1$):** La ganancia máxima media es diferente entre ambos estados ($\\mu_{\\text{R}} \\neq \\mu_{\\text{Sano}}$)."
         )
         t1, t2, t3, t4 = st.columns(4)
-        t1.metric("Ganancia máx. Sano", f"{res['media_gmax_sano']:.2f} dB")
-        t2.metric("Ganancia máx. Fallo resistencia", f"{res['media_gmax_resistencia']:.2f} dB")
-        t3.metric("Estadístico t", f"{res['t_stat']:.4f}")
-        t4.metric("Valor p", f"{res['p_val_ttest']:.4e}")
+        t1.metric("Media Sano", f"{res['media_gmax_sano']:.2f} dB")
+        t2.metric("Media Fallo resistencia", f"{res['media_gmax_resistencia']:.2f} dB")
+        t3.metric("Estadístico t · Valor p", f"t = {res['t_stat']:.2f} · p = {res['p_val_ttest']:.2e}")
+        t4.metric("IC 95% diferencia", f"[{res['ci_low']:.2f}, {res['ci_high']:.2f}] dB")
 
-        st.subheader("4.2. Regresión lineal y correlación")
         st.write(
-            "Relación lineal entre la frecuencia de corte (cutoff_freq_hz) y la ganancia en la banda de paso "
-            "(passband_gain_db):"
+            f"**Interpretación:** Con una diferencia media de **{res['diff_medias']:.2f} dB**, un intervalo de confianza "
+            f"al 95% de **[{res['ci_low']:.2f}, {res['ci_high']:.2f}] dB** que no incluye el cero y un valor "
+            f"**p = {res['p_val_ttest']:.2e} < 0.05**, se rechaza $H_0$: existe diferencia estadísticamente significativa "
+            "en la ganancia máxima cuando ocurre Fallo resistencia."
         )
+
+        st.markdown("### Regresión lineal simple y correlación: Frecuencia de corte vs. Ganancia en banda de paso")
         r1, r2, r3 = st.columns(3)
         r1.metric("Correlación de Pearson (r)", f"{res['r_val']:.4f}")
-        r2.metric("Coeficiente R²", f"{res['r2_val']:.4f}")
-        r3.metric("Pendiente", f"{res['slope']:.6f}")
+        r2.metric("Coeficiente de determinación (R²)", f"{res['r2_val']:.4f}")
+        r3.metric("Valor p de pendiente", f"{res['p_val_reg']:.2e}")
 
-        st.subheader("4.3. Aplicación de técnicas inferenciales en proyectos reales")
         fig, ax = plt.subplots(figsize=(7.5, 4.2))
         muestra = df.sample(min(1000, len(df)), random_state=42)
         sns.regplot(
@@ -491,55 +575,82 @@ with col_main:
             line_kws={"color": "crimson", "linewidth": 2},
             ax=ax,
         )
-        ax.set_title("Regresión: frecuencia de corte vs. ganancia en banda de paso")
+        ax.set_title("Regresión lineal: frecuencia de corte vs. ganancia en banda de paso")
         ax.set_xlabel("Frecuencia de corte (Hz)")
         ax.set_ylabel("Ganancia en banda de paso (dB)")
         st.pyplot(fig)
         st.caption(
-            "Explicación de la gráfica: muestra la dispersión entre la frecuencia de corte y la ganancia en banda "
-            "de paso junto con la recta de ajuste lineal."
+            "Explicación de la gráfica: muestra la relación lineal negativa entre el desplazamiento de la frecuencia "
+            "de corte y la ganancia en banda de paso; sin embargo, se reconoce como limitación que la correlación "
+            "observada describe asociación estadística y no implica causalidad directa por sí sola, ya que ambas "
+            "magnitudes dependen de la degradación física subyacente de los componentes del filtro."
         )
 
-    # --------------------------------------------------------------------------
-    # UNIDAD 5: TÉCNICAS DE EXPLORACIÓN / K-MEANS (5.1, 5.2, 5.3)
-    # --------------------------------------------------------------------------
+    # ==========================================================================
+    # UNIDAD 5: TÉCNICA DE EXPLORACIÓN — AGRUPAMIENTO K-MEANS
+    # ==========================================================================
     elif unidad == "U5":
-        st.header("🎛️ Unidad 5: Técnicas de Exploración y Agrupamiento")
-
-        st.subheader("5.1. Análisis de agrupamiento y segmentación")
+        st.header("🎛️ Unidad 5: Agrupamiento K-Means y Selección por Coeficiente de Silueta")
         st.write(
-            "Con las 51 frecuencias estandarizadas se agrupa el conjunto en tres estados operativos: "
-            "**Circuito sano**, **Degradación temprana** y **Degradación crítica**."
+            "Se aplica **K-Means** sobre las **51 frecuencias estandarizadas** para descubrir grupos naturales de "
+            "comportamiento eléctrico sin usar las etiquetas previas, evaluando $k$ desde 2 hasta 6 mediante el "
+            "**Coeficiente de Silueta**."
         )
 
-        st.subheader("5.2. Reducción de dimensionalidad / Coeficiente de Silueta")
-        df_sil = pd.DataFrame(
-            [{"k": k, "coeficiente_silueta": round(v, 4)} for k, v in res["siluetas"].items()]
-        )
-        st.dataframe(df_sil, use_container_width=True)
+        col_k1, col_k2 = st.columns([1.2, 1.3])
+        with col_k1:
+            df_sil = pd.DataFrame(
+                [{"k": k, "coeficiente_silueta": round(v, 4)} for k, v in res["siluetas"].items()]
+            )
+            st.dataframe(df_sil, use_container_width=True)
+            st.write(
+                f"**Justificación de k = 3:** Aunque $k=2$ separa solo extremos globales, **$k=3$ alcanza un "
+                f"coeficiente de silueta alto ({res['siluetas'][3]:.4f})** y permite distinguir con precisión tres "
+                "regímenes operativos del circuito integrado: operación nominal, desgaste incipiente y falla crítica."
+            )
 
-        st.subheader("5.3. Uso de herramientas de software para la exploración de datos")
+        with col_k2:
+            fig, ax = plt.subplots(figsize=(6.2, 3.8))
+            ks = list(res["siluetas"].keys())
+            vals = list(res["siluetas"].values())
+            ax.plot(ks, vals, marker="o", linewidth=2, color="#d95f02")
+            ax.axvline(3, color="green", linestyle="--", label="k elegido = 3")
+            ax.set_title("Coeficiente de Silueta según número de clústeres (k)")
+            ax.set_xlabel("Número de clústeres (k)")
+            ax.set_ylabel("Puntaje promedio de silueta")
+            ax.set_xticks(ks)
+            ax.legend()
+            st.pyplot(fig)
+
+        st.markdown("### Perfilamiento de Segmentos y Acciones Diferenciadas")
         tabla_k = (
             df.groupby("estado_cluster", as_index=False)
             .agg(
                 simulaciones=("sim_id", "count"),
                 resonancia_prom_db=("peak_resonance_db", "mean"),
                 ganancia_max_prom_db=("max_gain_db", "mean"),
+                frec_corte_prom_hz=("cutoff_freq_hz", "mean"),
             )
-            .round(3)
+            .round(2)
         )
-        tabla_k["accion_sugerida"] = tabla_k["estado_cluster"].map(res["acciones_r5"])
+        tabla_k["accion_diferenciada"] = tabla_k["estado_cluster"].map(res["acciones_segmentos"])
         st.dataframe(tabla_k, use_container_width=True)
+        st.caption(
+            "Explicación de la tabla: cada clúster recibe un nombre propio del dominio electrónico y una acción "
+            "operativa distinta, priorizando la sustitución del componente en el grupo de Degradación crítica."
+        )
 
-    # --------------------------------------------------------------------------
-    # UNIDAD 6: COMUNICACIÓN DE RESULTADOS / DASHBOARD (6.1, 6.2, 6.3, 6.4)
-    # --------------------------------------------------------------------------
+    # ==========================================================================
+    # UNIDAD 6: DASHBOARD INTERACTIVO Y NARRATIVA DE DATOS
+    # ==========================================================================
     elif unidad == "U6":
-        st.header("📡 Unidad 6: Comunicación de Resultados y Dashboard")
+        st.header("📡 Unidad 6: Dashboard Interactivo de Diagnóstico de Circuitos")
         st.write(
-            "Subtemas 6.1 a 6.4: elige el tipo de fallo con el selectbox y mueve las barras deslizantes "
-            "(frecuencia de corte mínima y cantidad de curvas superpuestas) para actualizar las curvas de "
-            "Bode, los clústeres de riesgo y los datos mostrados."
+            "**Narrativa de diagnóstico:** Los análisis descriptivos, inferenciales y de agrupamiento demuestran que "
+            "la degradación de componentes modifica de forma medible la curva de Bode: **Fallo resistencia** reduce la "
+            "ganancia en banda de paso y altera la ganancia máxima, mientras que **Fallo condensador** desplaza la "
+            "frecuencia de corte y eleva los picos de resonancia. Usa el selector de estado y las barras deslizantes "
+            "para inspeccionar cada escenario y validar la recomendación de mantenimiento."
         )
 
         col_f1, col_f2, col_f3 = st.columns([1.4, 1.3, 1.3])
@@ -572,7 +683,7 @@ with col_main:
         if df_sel.empty:
             st.warning(
                 f"No hay simulaciones para '{fallo_elegido}' con frecuencia de corte >= {fc_min_sel} Hz. "
-                "Reduce el slider de frecuencia de corte mínima."
+                "Desliza hacia la izquierda la frecuencia de corte mínima."
             )
         else:
             cluster_dom = df_sel["estado_cluster"].mode().iloc[0]
@@ -583,10 +694,9 @@ with col_main:
             k3.metric("Resonancia promedio", f"{df_sel['peak_resonance_db'].mean():.2f} dB")
             k4.metric("Frec. corte media", f"{df_sel['cutoff_freq_hz'].mean():.0f} Hz")
 
-            st.info(f"**Acción técnica:** {res['acciones_r5'][cluster_dom]}")
+            st.info(f"**Recomendación sustentada en el análisis:** {res['acciones_segmentos'][cluster_dom]}")
 
             col_d1, col_d2 = st.columns(2)
-
             with col_d1:
                 st.subheader(f"Curvas de Bode superpuestas — {fallo_elegido}")
                 fig, ax = plt.subplots(figsize=(6.8, 4.3))
@@ -628,11 +738,11 @@ with col_main:
                 ax.set_title(f"Distribución por clúster (fc >= {fc_min_sel} Hz)")
                 st.pyplot(fig)
                 st.caption(
-                    "Explicación de la gráfica: muestra cómo se reparten las simulaciones filtradas entre "
-                    "Circuito sano, Degradación temprana y Degradación crítica."
+                    "Explicación de la gráfica: muestra la proporción de simulaciones asignadas a Circuito sano, "
+                    "Degradación temprana y Degradación crítica dentro del filtro seleccionado."
                 )
 
-            st.subheader("Simulaciones filtradas")
+            st.subheader("Detalle de simulaciones filtradas")
             st.dataframe(
                 df_sel[[
                     "sim_id",
