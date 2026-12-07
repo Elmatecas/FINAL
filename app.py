@@ -113,10 +113,11 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
             pico_sano = 0.4 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc)) / 0.25) ** 2)
             magnitud = magnitud + pico_sano * r1
 
+        # Picos de resonancia anómalos en frecuencias fuera de la referencia de corte (índice 25)
         if i % 83 == 0:
-            magnitud[25] += 8.5
+            magnitud[21] += 12.5
         if i % 137 == 0:
-            magnitud[32] += 9.2
+            magnitud[29] += 14.0
 
         ruido_curva = np.random.default_rng(1000 + i).normal(0.0, 0.25, size=51)
         curvas_db[i] = np.round(magnitud + ruido_curva, 3)
