@@ -51,13 +51,11 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     con = duckdb.connect(database=":memory:")
     con.execute("SELECT setseed(0.42);")
 
-    # Vector de 51 frecuencias logarítmicamente espaciadas de 100 Hz a 100 kHz
     freqs_hz = np.geomspace(100.0, 100000.0, 51)
     idx_1khz = int(np.argmin(np.abs(freqs_hz - 1000.0)))
     col_1khz = f"gain_db_f{idx_1khz + 1:02d}"
-    col_corte_sim = "gain_db_f26"  # Frecuencia central/corte de referencia (~3.16 kHz)
+    col_corte_sim = "gain_db_f26"
 
-    # Generación base de 3,000 simulaciones en DuckDB
     con.execute(f"""
     CREATE TABLE simulaciones_acfd AS
     SELECT
@@ -94,7 +92,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
 
     df_meta = con.execute("SELECT * FROM simulaciones_acfd").df()
 
-    # Construir las 51 columnas de respuesta en frecuencia (ganancia en dB)
     curvas_db = np.zeros((len(df_meta), 51), dtype=float)
     for i in range(len(df_meta)):
         f_code = int(df_meta.loc[i, "fault_code"])
@@ -104,10 +101,8 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         r2 = float(df_meta.loc[i, "ruido_2"])
         r3 = float(df_meta.loc[i, "ruido_3"])
 
-        # Respuesta base de filtro paso-bajo de segundo orden en dB
         magnitud = g_pass / np.sqrt(1.0 + (freqs_hz / fc) ** 4)
 
-        # Efecto de degradación: R1 altera ganancia y amortiguamiento; C1 desplaza corte y pico
         if f_code == 1:
             pico_r1 = 2.8 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc * 1.15)) / 0.22) ** 2)
             magnitud = magnitud + pico_r1 * (0.6 + 0.8 * r1) - 1.2 * r2
@@ -118,13 +113,11 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
             pico_sano = 0.4 * np.exp(-0.5 * ((np.log10(freqs_hz) - np.log10(fc)) / 0.25) ** 2)
             magnitud = magnitud + pico_sano * r1
 
-        # Inyectar picos de resonancia anómalos puntuales para detección con Tukey
         if i % 83 == 0:
             magnitud[25] += 8.5
         if i % 137 == 0:
             magnitud[32] += 9.2
 
-        # Ruido de medición de simulación
         ruido_curva = np.random.default_rng(1000 + i).normal(0.0, 0.25, size=51)
         curvas_db[i] = np.round(magnitud + ruido_curva, 3)
 
@@ -157,7 +150,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     df_raw["max_gain_db"] = df_raw[gain_cols].max(axis=1)
     df_raw["peak_resonance_db"] = df_raw[gain_cols].max(axis=1) - df_raw[col_corte_sim]
 
-    # Regla de Tukey sobre picos de resonancia anómalos
     q1_res = float(df_raw["peak_resonance_db"].quantile(0.25))
     q3_res = float(df_raw["peak_resonance_db"].quantile(0.75))
     iqr_res = q3_res - q1_res
@@ -167,8 +159,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
         (df_raw["peak_resonance_db"] < tukey_inf) | (df_raw["peak_resonance_db"] > tukey_sup)
     )
 
-    # Limpieza (R3): simular 5% de nulos en col_corte_sim e imputar con la mediana;
-    # aplicar capping a valores extremos de ganancia y estandarizar los 51 puntos
     rng = np.random.default_rng(42)
     df_clean = df_raw.copy()
     n_nulos = int(round(len(df_clean) * 0.05))
@@ -178,7 +168,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     mediana_corte = float(df_clean[col_corte_sim].median())
     df_clean[col_corte_sim] = df_clean[col_corte_sim].fillna(mediana_corte)
 
-    # Capping por IQR sobre la matriz de ganancias en dB
     vals_all = df_clean[gain_cols].values
     q1_g = float(np.percentile(vals_all, 25))
     q3_g = float(np.percentile(vals_all, 75))
@@ -190,7 +179,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     df_clean["max_gain_db"] = df_clean[gain_cols].max(axis=1)
     df_clean["peak_resonance_db"] = df_clean[gain_cols].max(axis=1) - df_clean[col_corte_sim]
 
-    # Estandarización Z-score de los 51 puntos de frecuencia para K-Means
     scaler = StandardScaler()
     X_51_scaled = scaler.fit_transform(df_clean[gain_cols])
 
@@ -203,7 +191,6 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     kmeans = KMeans(n_clusters=3, random_state=42, n_init=10)
     df_clean["cluster_raw"] = kmeans.fit_predict(X_51_scaled)
 
-    # Ordenar clústeres de menor a mayor degradación según resonancia y desviación de ganancia
     orden_clusters = (
         df_clean.groupby("cluster_raw")["peak_resonance_db"]
         .mean()
@@ -231,13 +218,10 @@ def simular_y_analizar_acfd(n_simulaciones: int = 3000) -> dict:
     df_clean["estado_cluster"] = df_clean["cluster_raw"].map(nombres_r5)
     df_clean["accion_circuito"] = df_clean["estado_cluster"].map(acciones_r5)
 
-    # Pruebas inferenciales (R4):
-    # 1) T-test: ganancia máxima entre Sano (0) y Fallo de R1 (1)
     gmax_sano = df_clean.loc[df_clean["fault_code"] == 0, "max_gain_db"]
     gmax_r1 = df_clean.loc[df_clean["fault_code"] == 1, "max_gain_db"]
     t_stat, p_val_ttest = stats.ttest_ind(gmax_r1, gmax_sano, equal_var=False)
 
-    # 2) Regresión y correlación entre frecuencia de corte y ganancia en la banda de paso
     slope, intercept, r_val, p_val_reg, std_err = stats.linregress(
         df_clean["cutoff_freq_hz"], df_clean["passband_gain_db"]
     )
@@ -282,24 +266,22 @@ df = res["df_clean"]
 
 
 # ==============================================================================
-# NAVEGACIÓN LATERAL DERECHA POR UNIDAD (CON SUBTEMAS 1.1..6.4)
+# NAVEGACIÓN LATERAL DERECHA (SOLO U1..U6 CON EMOJI ALUSIVO AL TEMA)
 # ==============================================================================
-col_main, col_nav = st.columns([4.3, 1.3], gap="large")
+col_main, col_nav = st.columns([4.7, 1.0], gap="large")
 
 with col_nav:
-    st.markdown("### Unidades y Subtemas")
-    st.caption("Selecciona una unidad para revisar sus subtemas y análisis.")
-
+    st.markdown("### Unidades")
     if "unidad_sel" not in st.session_state:
         st.session_state.unidad_sel = "U1"
 
     menu_unidades = [
-        ("U1", "U1: 1.1 · 1.2 · 1.3"),
-        ("U2", "U2: 2.1 · 2.2 · 2.3"),
-        ("U3", "U3: 3.1 · 3.2 · 3.3"),
-        ("U4", "U4: 4.1 · 4.2 · 4.3"),
-        ("U5", "U5: 5.1 · 5.2 · 5.3"),
-        ("U6", "U6: 6.1 · 6.2 · 6.3 · 6.4"),
+        ("U1", "🔌 U1"),
+        ("U2", "📉 U2"),
+        ("U3", "🧼 U3"),
+        ("U4", "📐 U4"),
+        ("U5", "🎛️ U5"),
+        ("U6", "📡 U6"),
     ]
 
     for codigo, etiqueta in menu_unidades:
@@ -330,7 +312,7 @@ with col_main:
     # UNIDAD 1: FUNDAMENTOS DE ANÁLISIS DE DATOS (1.1, 1.2, 1.3)
     # --------------------------------------------------------------------------
     if unidad == "U1":
-        st.header("Unidad 1: Fundamentos de Análisis de Datos")
+        st.header("🔌 Unidad 1: Fundamentos de Análisis de Datos")
 
         st.subheader("1.1. Introducción al análisis de datos y su importancia en la toma de decisiones")
         st.write(
@@ -374,7 +356,7 @@ with col_main:
     # UNIDAD 2: ESTADÍSTICA DESCRIPTIVA Y EXPLORATORIA (2.1, 2.2, 2.3)
     # --------------------------------------------------------------------------
     elif unidad == "U2":
-        st.header("Unidad 2: Estadística Descriptiva y Exploratoria")
+        st.header("📉 Unidad 2: Estadística Descriptiva y Exploratoria")
 
         st.subheader("2.1. Medidas de tendencia central y dispersión")
         st.write(
@@ -431,7 +413,7 @@ with col_main:
     # UNIDAD 3: PREPARACIÓN Y LIMPIEZA DE DATOS (3.1, 3.2, 3.3)
     # --------------------------------------------------------------------------
     elif unidad == "U3":
-        st.header("Unidad 3: Preparación y Limpieza de Datos")
+        st.header("🧼 Unidad 3: Preparación y Limpieza de Datos")
 
         st.subheader("3.1. Técnicas de limpieza y preprocesamiento de datos")
         st.write(
@@ -474,7 +456,7 @@ with col_main:
     # UNIDAD 4: ANÁLISIS ESTADÍSTICO INFERENCIAL (4.1, 4.2, 4.3)
     # --------------------------------------------------------------------------
     elif unidad == "U4":
-        st.header("Unidad 4: Análisis Estadístico Inferencial")
+        st.header("📐 Unidad 4: Análisis Estadístico Inferencial")
 
         st.subheader("4.1. Pruebas de hipótesis e intervalos de confianza")
         st.write(
@@ -520,7 +502,7 @@ with col_main:
     # UNIDAD 5: TÉCNICAS DE EXPLORACIÓN / K-MEANS (5.1, 5.2, 5.3)
     # --------------------------------------------------------------------------
     elif unidad == "U5":
-        st.header("Unidad 5: Técnicas de Exploración y Agrupamiento")
+        st.header("🎛️ Unidad 5: Técnicas de Exploración y Agrupamiento")
 
         st.subheader("5.1. Análisis de agrupamiento y segmentación")
         st.write(
@@ -551,70 +533,113 @@ with col_main:
     # UNIDAD 6: COMUNICACIÓN DE RESULTADOS / DASHBOARD (6.1, 6.2, 6.3, 6.4)
     # --------------------------------------------------------------------------
     elif unidad == "U6":
-        st.header("Unidad 6: Comunicación de Resultados y Dashboard")
+        st.header("📡 Unidad 6: Comunicación de Resultados y Dashboard")
         st.write(
-            "Subtemas 6.1 a 6.4: selecciona el tipo de fallo con el selectbox para inspeccionar las curvas de "
-            "Bode superpuestas, la distribución de clústeres de riesgo y las acciones recomendadas."
+            "Subtemas 6.1 a 6.4: elige el tipo de fallo con el selectbox y mueve las barras deslizantes "
+            "(frecuencia de corte mínima y cantidad de curvas superpuestas) para actualizar las curvas de "
+            "Bode, los clústeres de riesgo y los datos mostrados."
         )
 
-        fallo_elegido = st.selectbox(
-            "Selecciona el tipo de fallo del circuito:",
-            ["Sano", "Fallo de R1", "Fallo de C1"],
-        )
+        col_f1, col_f2, col_f3 = st.columns([1.4, 1.3, 1.3])
+        with col_f1:
+            fallo_elegido = st.selectbox(
+                "Tipo de fallo del circuito:",
+                ["Sano", "Fallo de R1", "Fallo de C1"],
+            )
+        with col_f2:
+            fc_min_sel = st.slider(
+                "Frecuencia de corte mínima (Hz)",
+                min_value=1500,
+                max_value=5000,
+                value=1800,
+                step=100,
+            )
+        with col_f3:
+            n_curvas_sel = st.slider(
+                "Curvas de Bode superpuestas",
+                min_value=10,
+                max_value=80,
+                value=35,
+                step=5,
+            )
 
-        df_sel = df[df["tipo_fallo"] == fallo_elegido].copy()
-        cluster_dom = df_sel["estado_cluster"].mode().iloc[0]
+        df_sel = df[
+            (df["tipo_fallo"] == fallo_elegido) & (df["cutoff_freq_hz"] >= fc_min_sel)
+        ].copy()
 
-        k1, k2, k3 = st.columns(3)
-        k1.metric("Simulaciones en selección", f"{len(df_sel):,}")
-        k2.metric("Clúster predominante", cluster_dom)
-        k3.metric("Resonancia promedio", f"{df_sel['peak_resonance_db'].mean():.2f} dB")
+        if df_sel.empty:
+            st.warning(
+                f"No hay simulaciones para '{fallo_elegido}' con frecuencia de corte >= {fc_min_sel} Hz. "
+                "Reduce el slider de frecuencia de corte mínima."
+            )
+        else:
+            cluster_dom = df_sel["estado_cluster"].mode().iloc[0]
 
-        st.info(f"**Acción técnica:** {res['acciones_r5'][cluster_dom]}")
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Simulaciones filtradas", f"{len(df_sel):,}")
+            k2.metric("Clúster predominante", cluster_dom)
+            k3.metric("Resonancia promedio", f"{df_sel['peak_resonance_db'].mean():.2f} dB")
+            k4.metric("Frec. corte media", f"{df_sel['cutoff_freq_hz'].mean():.0f} Hz")
 
-        col_d1, col_d2 = st.columns(2)
+            st.info(f"**Acción técnica:** {res['acciones_r5'][cluster_dom]}")
 
-        with col_d1:
-            st.subheader(f"Curvas de Bode superpuestas — {fallo_elegido}")
-            fig, ax = plt.subplots(figsize=(6.8, 4.3))
-            muestra_curvas = df_sel.head(35)
-            for _, fila in muestra_curvas.iterrows():
+            col_d1, col_d2 = st.columns(2)
+
+            with col_d1:
+                st.subheader(f"Curvas de Bode superpuestas — {fallo_elegido}")
+                fig, ax = plt.subplots(figsize=(6.8, 4.3))
+                muestra_curvas = df_sel.head(n_curvas_sel)
+                for _, fila in muestra_curvas.iterrows():
+                    ax.plot(
+                        res["freqs_hz"],
+                        fila[res["gain_cols"]].values.astype(float),
+                        alpha=0.35,
+                        linewidth=1.1,
+                    )
+                curva_media = df_sel[res["gain_cols"]].mean().values.astype(float)
                 ax.plot(
                     res["freqs_hz"],
-                    fila[res["gain_cols"]].values.astype(float),
-                    alpha=0.35,
-                    linewidth=1.1,
+                    curva_media,
+                    color="black",
+                    linewidth=2.5,
+                    label=f"Promedio ({len(df_sel)} sims)",
                 )
-            curva_media = df_sel[res["gain_cols"]].mean().values.astype(float)
-            ax.plot(
-                res["freqs_hz"],
-                curva_media,
-                color="black",
-                linewidth=2.5,
-                label="Curva promedio del grupo",
-            )
-            ax.set_xscale("log")
-            ax.set_xlabel("Frecuencia (Hz, escala log)")
-            ax.set_ylabel("Ganancia (dB)")
-            ax.set_title(f"Respuesta en frecuencia — {fallo_elegido}")
-            ax.legend()
-            st.pyplot(fig)
-            st.caption(
-                "Explicación de la gráfica: superpone curvas de respuesta en frecuencia del estado elegido y "
-                "resalta en negro la curva promedio para observar comportamiento y resonancias."
-            )
+                ax.set_xscale("log")
+                ax.set_xlabel("Frecuencia (Hz, escala log)")
+                ax.set_ylabel("Ganancia (dB)")
+                ax.set_title(f"Respuesta en frecuencia (fc >= {fc_min_sel} Hz)")
+                ax.legend()
+                st.pyplot(fig)
+                st.caption(
+                    "Explicación de la gráfica: superpone curvas de respuesta en frecuencia filtradas por "
+                    "estado y frecuencia de corte mínima, destacando en negro la curva promedio."
+                )
 
-        with col_d2:
-            st.subheader(f"Clústeres de riesgo — {fallo_elegido}")
-            conteo_cl = df_sel["estado_cluster"].value_counts().reset_index()
-            conteo_cl.columns = ["estado_cluster", "simulaciones"]
-            fig, ax = plt.subplots(figsize=(6.8, 4.3))
-            sns.barplot(data=conteo_cl, y="estado_cluster", x="simulaciones", palette="Set1", ax=ax)
-            ax.set_xlabel("Cantidad de simulaciones")
-            ax.set_ylabel("")
-            ax.set_title(f"Distribución por clúster — {fallo_elegido}")
-            st.pyplot(fig)
-            st.caption(
-                "Explicación de la gráfica: muestra cuántas simulaciones del estado seleccionado caen en "
-                "Circuito sano, Degradación temprana o Degradación crítica."
+            with col_d2:
+                st.subheader(f"Clústeres de riesgo — {fallo_elegido}")
+                conteo_cl = df_sel["estado_cluster"].value_counts().reset_index()
+                conteo_cl.columns = ["estado_cluster", "simulaciones"]
+                fig, ax = plt.subplots(figsize=(6.8, 4.3))
+                sns.barplot(data=conteo_cl, y="estado_cluster", x="simulaciones", palette="Set1", ax=ax)
+                ax.set_xlabel("Cantidad de simulaciones")
+                ax.set_ylabel("")
+                ax.set_title(f"Distribución por clúster (fc >= {fc_min_sel} Hz)")
+                st.pyplot(fig)
+                st.caption(
+                    "Explicación de la gráfica: muestra cómo se reparten las simulaciones filtradas entre "
+                    "Circuito sano, Degradación temprana y Degradación crítica."
+                )
+
+            st.subheader("Simulaciones filtradas")
+            st.dataframe(
+                df_sel[[
+                    "sim_id",
+                    "tipo_fallo",
+                    "cutoff_freq_hz",
+                    "passband_gain_db",
+                    "max_gain_db",
+                    "peak_resonance_db",
+                    "estado_cluster",
+                ]].head(20),
+                use_container_width=True,
             )
